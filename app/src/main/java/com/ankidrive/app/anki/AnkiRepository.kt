@@ -137,9 +137,51 @@ class AnkiRepository(private val context: Context) {
             return FetchResult.Error("Missing AnkiDroid database permission.")
         }
 
+        var totalNewlySkipped = 0
+        // AnkiDroid returns the next `limit` due cards in scheduler order. If every row in the window
+        // was skipped (manually, or auto-skipped for images/MathJax) the deck is NOT necessarily
+        // finished, so widen the window and try again rather than reporting "deck complete".
+        while (true) {
+            val skippedBefore = synchronized(skippedKeys) { skippedKeys.size }
+            val limit = min(MAX_FETCH_LIMIT, skippedBefore + 10)
+            val pass = fetchNextCardOnce(deckId, skippedKeys, skipImagesAndMathJax, limit)
+            when (pass) {
+                is PassResult.Done -> {
+                    val res = pass.result
+                    totalNewlySkipped += pass.newlySkipped
+                    return when (res) {
+                        is FetchResult.Card -> res.copy(newlySkippedCount = totalNewlySkipped)
+                        is FetchResult.DeckComplete -> res.copy(newlySkippedCount = totalNewlySkipped)
+                        is FetchResult.Error -> res
+                    }
+                }
+                is PassResult.WindowExhausted -> {
+                    totalNewlySkipped += pass.newlySkipped
+                    val skippedAfter = synchronized(skippedKeys) { skippedKeys.size }
+                    if (limit >= MAX_FETCH_LIMIT || skippedAfter <= skippedBefore) {
+                        return FetchResult.Error(
+                            "Too many cards skipped this session to find the next one. Review the rest on your phone."
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private sealed class PassResult {
+        data class Done(val result: FetchResult, val newlySkipped: Int) : PassResult()
+        data class WindowExhausted(val newlySkipped: Int) : PassResult()
+    }
+
+    private fun fetchNextCardOnce(
+        deckId: Long,
+        skippedKeys: MutableSet<Pair<Long, Int>>,
+        skipImagesAndMathJax: Boolean,
+        limit: Int
+    ): PassResult {
         var newlySkipped = 0
         val skippedSnapshot = synchronized(skippedKeys) { skippedKeys.toSet() }
-        val limit = min(200, skippedSnapshot.size + 10)
+        var rowsSeen = 0
 
         return try {
             context.contentResolver.query(
@@ -154,6 +196,7 @@ class AnkiRepository(private val context: Context) {
                 val btnIdx = cursor.getColumnIndex(AnkiContract.ReviewInfo.BUTTON_COUNT)
 
                 while (cursor.moveToNext()) {
+                    rowsSeen++
                     val noteId = cursor.getLong(noteIdIdx)
                     val cardOrd = cursor.getInt(ordIdx)
                     val key = noteId to cardOrd
@@ -162,7 +205,13 @@ class AnkiRepository(private val context: Context) {
                     }
 
                     val buttonCount = if (btnIdx >= 0) cursor.getInt(btnIdx).coerceIn(2, 4) else 4
-                    val qa = loadQuestionAndAnswer(noteId, cardOrd) ?: continue
+                    val qa = loadQuestionAndAnswer(noteId, cardOrd)
+                    if (qa == null) {
+                        // Unreadable card: skip it for this session so it can't block the queue.
+                        synchronized(skippedKeys) { skippedKeys.add(key) }
+                        newlySkipped++
+                        continue
+                    }
                     val rawQ = qa.first
                     val rawA = qa.second
 
@@ -179,7 +228,7 @@ class AnkiRepository(private val context: Context) {
                     val qSpeech = MedicalTextCleaner.cleanForSpeech(rawQ).ifBlank { "Blank question." }
                     val aSpeech = MedicalTextCleaner.cleanForSpeech(rawA).ifBlank { "Blank answer." }
 
-                    return FetchResult.Card(
+                    return PassResult.Done(FetchResult.Card(
                         card = ReviewCard(
                             noteId = noteId,
                             cardOrd = cardOrd,
@@ -193,21 +242,34 @@ class AnkiRepository(private val context: Context) {
                             buttonCount = buttonCount
                         ),
                         newlySkippedCount = newlySkipped
-                    )
+                    ), newlySkipped)
                 }
 
-                FetchResult.DeckComplete(newlySkippedCount = newlySkipped)
-            } ?: FetchResult.Error("No response from AnkiDroid API. Is 'Enable AnkiDroid API' turned on?")
+                if (rowsSeen >= limit) {
+                    // Window full of skipped cards: there may be more due cards beyond it.
+                    PassResult.WindowExhausted(newlySkipped)
+                } else {
+                    PassResult.Done(FetchResult.DeckComplete(newlySkippedCount = newlySkipped), newlySkipped)
+                }
+            } ?: PassResult.Done(
+                FetchResult.Error("No response from AnkiDroid API. Is 'Enable AnkiDroid API' turned on?"),
+                newlySkipped
+            )
         } catch (t: Throwable) {
             AnkiDriveApp.saveError(context, "FetchNextCard", t)
-            FetchResult.Error("Error loading card (${t.javaClass.simpleName}): ${t.message ?: "unknown error"}")
+            PassResult.Done(
+                FetchResult.Error("Error loading card (${t.javaClass.simpleName}): ${t.message ?: "unknown error"}"),
+                newlySkipped
+            )
         }
     }
 
     private fun loadQuestionAndAnswer(noteId: Long, cardOrd: Int): Pair<String, String>? {
         // First inspect raw note fields: for Basic (non-Cloze) notes, flds[0] is Question and flds[1] is Answer,
         // which cleanly excludes Extra and SourceNote fields from TTS.
-        try {
+        // Only valid for the first card template: ord > 0 (e.g. the reverse card of "Basic (and reversed)")
+        // asks field 1 and answers with field 0, so those use the rendered card instead.
+        if (cardOrd == 0) try {
             context.contentResolver.query(
                 AnkiContract.noteUri(noteId),
                 arrayOf(AnkiContract.Note.FLDS),
@@ -220,7 +282,7 @@ class AnkiRepository(private val context: Context) {
                     if (fldsIdx >= 0) {
                         val fldsRaw = cursor.getString(fldsIdx) ?: ""
                         val parts = fldsRaw.split('\u001f')
-                        if (parts.size >= 2 && !parts[0].contains("{{c")) {
+                        if (parts.size >= 2 && !CLOZE_REGEX.containsMatchIn(fldsRaw) && parts[0].isNotBlank()) {
                             return parts[0] to parts[1]
                         }
                     }
@@ -297,5 +359,10 @@ class AnkiRepository(private val context: Context) {
             AnkiDriveApp.saveError(context, "BuryCard", t)
             false
         }
+    }
+
+    private companion object {
+        val CLOZE_REGEX = Regex("""\{\{c\d+::""")
+        const val MAX_FETCH_LIMIT = 500
     }
 }

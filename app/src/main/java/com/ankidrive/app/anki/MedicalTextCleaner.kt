@@ -3,7 +3,14 @@ package com.ankidrive.app.anki
 object MedicalTextCleaner {
 
     private val IMG_REGEX = Regex("""<img\b""", RegexOption.IGNORE_CASE)
-    private val MATHJAX_REGEX = Regex("""\\\(|\\\[|\[\$\]|\$\$""")
+    private val MATHJAX_REGEX = Regex("""\\\(|\\\[|\[\$\$?\]|\$\$|\[latex\]""", RegexOption.IGNORE_CASE)
+
+    private val WHITESPACE_REGEX = Regex("""\s+""")
+    private val SPACE_BEFORE_PUNCT_REGEX = Regex("""\s+([.,;:])""")
+    private val PUNCT_NEEDS_SPACE_REGEX = Regex("""([.,;:])(?=[^\s\d])""")
+    private val REPEATED_PUNCT_REGEX = Regex("""([.,])\s*[.,]+""")
+    private val DISPLAY_SPACES_REGEX = Regex("""[ \t]+""")
+    private val DISPLAY_BLANK_LINES_REGEX = Regex("""\n{3,}""")
 
     private val STYLE_REGEX = Regex("""<style\b[^>]*>.*?</style>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val SCRIPT_REGEX = Regex("""<script\b[^>]*>.*?</script>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
@@ -74,10 +81,13 @@ object MedicalTextCleaner {
             }
         }
 
-        text = text.replace(Regex("""\s+"""), " ")
-            .replace(Regex("""\s*([.,;:])\s*"""), "$1 ")
-            .replace(Regex("""([.,])\s*([.,])+"""), "$1 ")
-            .trim()
+        text = WHITESPACE_REGEX.replace(text, " ")
+        // Remove space before punctuation, then ensure a space after it, but never split
+        // decimals or thousands separators ("2.5 mg", "1,000") or ratios ("1:2").
+        text = SPACE_BEFORE_PUNCT_REGEX.replace(text, "$1")
+        text = PUNCT_NEEDS_SPACE_REGEX.replace(text, "$1 ")
+        text = REPEATED_PUNCT_REGEX.replace(text, "$1 ")
+        text = WHITESPACE_REGEX.replace(text, " ").trim()
         return text
     }
 
@@ -90,12 +100,12 @@ object MedicalTextCleaner {
         text = replaceUnicodeSubSup(text)
 
         return text.lines()
-            .map { it.replace(Regex("""[ \t]+"""), " ").trim() }
+            .map { it.replace(DISPLAY_SPACES_REGEX, " ").trim() }
             .filterIndexed { index, line ->
                 line.isNotEmpty() || index > 0
             }
             .joinToString("\n")
-            .replace(Regex("""\n{3,}"""), "\n\n")
+            .replace(DISPLAY_BLANK_LINES_REGEX, "\n\n")
             .trim()
     }
 
@@ -120,14 +130,22 @@ object MedicalTextCleaner {
             .replace("&apos;", "'", ignoreCase = true)
 
         text = NUMERIC_ENTITY_DEC.replace(text) { m ->
-            val code = m.groupValues[1].toIntOrNull()
-            if (code != null && code in 1..0x10FFFF) code.toChar().toString() else m.value
+            codePointToString(m.groupValues[1].toIntOrNull()) ?: m.value
         }
         text = NUMERIC_ENTITY_HEX.replace(text) { m ->
-            val code = m.groupValues[1].toIntOrNull(16)
-            if (code != null && code in 1..0x10FFFF) code.toChar().toString() else m.value
+            codePointToString(m.groupValues[1].toIntOrNull(16)) ?: m.value
         }
         return text
+    }
+
+    /** Converts a code point to a string; Int.toChar() would truncate anything above U+FFFF. */
+    private fun codePointToString(code: Int?): String? {
+        if (code == null || code !in 1..0x10FFFF || code in 0xD800..0xDFFF) return null
+        return try {
+            String(Character.toChars(code))
+        } catch (_: IllegalArgumentException) {
+            null
+        }
     }
 
     private fun replaceUnicodeSubSup(input: String): String {

@@ -39,6 +39,30 @@ class MedicalTextCleanerTest {
     }
 
     @Test
+    fun `does not split decimals thousands or ratios when speaking`() {
+        val speech = MedicalTextCleaner.cleanForSpeech("Dose 2.5 mg/kg, max 1,000 mg; ratio 1:2.Next")
+        assertEquals("Dose 2.5 mg/kg, max 1,000 mg; ratio 1:2. Next", speech)
+    }
+
+    @Test
+    fun `tidies spacing around punctuation from block breaks`() {
+        val speech = MedicalTextCleaner.cleanForSpeech("Causes<br>Hypoxia<br><br>Hypercarbia")
+        assertEquals("Causes. Hypoxia. Hypercarbia", speech)
+    }
+
+    @Test
+    fun `decodes numeric entities above the BMP without corruption`() {
+        val display = MedicalTextCleaner.cleanForDisplay("Heart &#x1F493; &#955; &#65;")
+        assertEquals("Heart 💓 λ A", display)
+    }
+
+    @Test
+    fun `detects legacy latex tags`() {
+        assertTrue(MedicalTextCleaner.hasImageOrMathJax("[latex]x^2[/latex]"))
+        assertTrue(MedicalTextCleaner.hasImageOrMathJax("[\$\$]x^2[/\$\$]"))
+    }
+
+    @Test
     fun `strips sound and tts tags cleanly`() {
         val raw = "What is MAC? [sound:mac.mp3] {{tts en_US speed=1.1:Question}}"
         val speech = MedicalTextCleaner.cleanForSpeech(raw)

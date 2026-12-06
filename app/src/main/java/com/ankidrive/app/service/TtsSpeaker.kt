@@ -2,39 +2,87 @@ package com.ankidrive.app.service
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.os.Handler
+import android.os.Looper
 import android.speech.tts.TextToSpeech
 import com.ankidrive.app.AnkiDriveApp
 import java.util.Locale
 
+/**
+ * Thin wrapper around [TextToSpeech] that:
+ *  - queues the most recent request until the engine is ready,
+ *  - retries initialisation if the engine fails to bind,
+ *  - re-creates the engine if it dies (e.g. the TTS app is updated or killed mid-drive).
+ *
+ * All public methods are expected to be called on the main thread.
+ */
 class TtsSpeaker(context: Context) {
 
     private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var tts: TextToSpeech? = null
 
     @Volatile
     private var isReady = false
+
+    @Volatile
+    private var isShutdown = false
+
+    @Volatile
     private var pendingSpeech: Pair<String, Float>? = null
 
+    private var initAttempts = 0
+
     init {
+        initEngine()
+    }
+
+    private fun initEngine() {
+        if (isShutdown) return
+        initAttempts++
+        isReady = false
         try {
-            tts = TextToSpeech(appContext) { status ->
-                if (status == TextToSpeech.SUCCESS) {
-                    setupEngine()
-                    isReady = true
-                    pendingSpeech?.let { (text, rate) ->
-                        pendingSpeech = null
-                        speak(text, rate)
-                    }
-                }
+            var created: TextToSpeech? = null
+            created = TextToSpeech(appContext) { status ->
+                // onInit may be delivered on a binder thread on some engines; hop to main.
+                mainHandler.post { onEngineInit(created, status) }
             }
+            tts = created
         } catch (t: Throwable) {
             AnkiDriveApp.saveError(appContext, "TtsInit", t)
+            scheduleReinit()
         }
     }
 
-    private fun setupEngine() {
+    private fun onEngineInit(engine: TextToSpeech?, status: Int) {
+        if (isShutdown || engine == null || engine !== tts) return
+        if (status == TextToSpeech.SUCCESS) {
+            setupEngine(engine)
+            isReady = true
+            initAttempts = 0
+            pendingSpeech?.let { (text, rate) ->
+                pendingSpeech = null
+                speak(text, rate)
+            }
+        } else {
+            AnkiDriveApp.saveError(appContext, "TtsInit", IllegalStateException("TextToSpeech init failed: status=$status"))
+            scheduleReinit()
+        }
+    }
+
+    private fun scheduleReinit() {
+        if (isShutdown || initAttempts >= MAX_INIT_ATTEMPTS) return
         try {
-            val engine = tts ?: return
+            tts?.shutdown()
+        } catch (_: Throwable) {
+        }
+        tts = null
+        isReady = false
+        mainHandler.postDelayed({ initEngine() }, REINIT_DELAY_MS * initAttempts)
+    }
+
+    private fun setupEngine(engine: TextToSpeech) {
+        try {
             val attrs = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
@@ -51,6 +99,7 @@ class TtsSpeaker(context: Context) {
     }
 
     fun speak(text: String, rate: Float) {
+        if (isShutdown) return
         val maxLen = try {
             TextToSpeech.getMaxSpeechInputLength().coerceAtMost(3500)
         } catch (_: Throwable) {
@@ -59,18 +108,32 @@ class TtsSpeaker(context: Context) {
         val clean = text.trim().take(maxLen)
         if (clean.isEmpty()) return
 
-        if (!isReady || tts == null) {
+        val engine = tts
+        if (!isReady || engine == null) {
             pendingSpeech = clean to rate
+            if (engine == null && initAttempts >= MAX_INIT_ATTEMPTS) {
+                // Previous attempts exhausted: a new speak request is a good moment to try again.
+                initAttempts = 0
+                initEngine()
+            }
             return
         }
 
         try {
-            val engine = tts ?: return
             engine.setSpeechRate(rate.coerceIn(0.7f, 1.5f))
             engine.playSilentUtterance(250L, TextToSpeech.QUEUE_FLUSH, "anki_leadin")
-            engine.speak(clean, TextToSpeech.QUEUE_ADD, null, "anki_speech_${System.currentTimeMillis()}")
+            val result = engine.speak(clean, TextToSpeech.QUEUE_ADD, null, "anki_speech_${System.currentTimeMillis()}")
+            if (result == TextToSpeech.ERROR) {
+                // Engine connection is likely dead; rebuild it and speak once it's back.
+                pendingSpeech = clean to rate
+                initAttempts = 0
+                scheduleReinit()
+            }
         } catch (t: Throwable) {
             AnkiDriveApp.saveError(appContext, "TtsSpeak", t)
+            pendingSpeech = clean to rate
+            initAttempts = 0
+            scheduleReinit()
         }
     }
 
@@ -85,8 +148,10 @@ class TtsSpeaker(context: Context) {
     }
 
     fun shutdown() {
+        isShutdown = true
         pendingSpeech = null
         isReady = false
+        mainHandler.removeCallbacksAndMessages(null)
         try {
             tts?.stop()
             tts?.shutdown()
@@ -94,5 +159,10 @@ class TtsSpeaker(context: Context) {
         } finally {
             tts = null
         }
+    }
+
+    private companion object {
+        const val MAX_INIT_ATTEMPTS = 3
+        const val REINIT_DELAY_MS = 1500L
     }
 }

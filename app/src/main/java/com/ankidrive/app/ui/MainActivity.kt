@@ -3,11 +3,13 @@ package com.ankidrive.app.ui
 import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.support.v4.media.MediaBrowserCompat
+import android.support.v4.media.session.MediaControllerCompat
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
@@ -31,6 +33,7 @@ import com.ankidrive.app.session.CardSide
 import com.ankidrive.app.session.DriveSessionState
 import com.ankidrive.app.session.SessionStateStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -42,6 +45,32 @@ class MainActivity : AppCompatActivity() {
 
     private var decks: List<DeckInfo> = emptyList()
     private var selectedDeck: DeckInfo? = null
+    private var deckLoadJob: Job? = null
+
+    // The UI drives the session through the MediaSession, exactly like Android Auto does. The
+    // service deliberately accepts no private command intents (it's exported, so any app could
+    // send them); MediaBrowser connections are restricted to this app and known media surfaces.
+    private lateinit var mediaBrowser: MediaBrowserCompat
+    private var controller: MediaControllerCompat? = null
+
+    private val connectionCallback = object : MediaBrowserCompat.ConnectionCallback() {
+        override fun onConnected() {
+            controller = try {
+                MediaControllerCompat(this@MainActivity, mediaBrowser.sessionToken)
+            } catch (t: Throwable) {
+                AnkiDriveApp.saveError(this@MainActivity, "MediaControllerInit", t)
+                null
+            }
+        }
+
+        override fun onConnectionSuspended() {
+            controller = null
+        }
+
+        override fun onConnectionFailed() {
+            controller = null
+        }
+    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -56,11 +85,42 @@ class MainActivity : AppCompatActivity() {
 
         repository = AnkiRepository(this)
         prefs = AppPrefs(this)
+        mediaBrowser = MediaBrowserCompat(
+            this,
+            ComponentName(this, AnkiDriveService::class.java),
+            connectionCallback,
+            null
+        )
 
         setupSettingsControls()
         setupActionButtons()
         observeSessionState()
         requestStartupPermissionsIfNeeded()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        connectToService()
+    }
+
+    override fun onStop() {
+        controller = null
+        try {
+            mediaBrowser.disconnect()
+        } catch (_: Throwable) {
+        }
+        super.onStop()
+    }
+
+    private fun connectToService() {
+        if (mediaBrowser.isConnected) return
+        try {
+            mediaBrowser.connect()
+        } catch (_: IllegalStateException) {
+            // Already connecting.
+        } catch (t: Throwable) {
+            AnkiDriveApp.saveError(this, "MediaBrowserConnect", t)
+        }
     }
 
     override fun onResume() {
@@ -102,14 +162,14 @@ class MainActivity : AppCompatActivity() {
             if (fromUser) {
                 prefs.ttsSpeed = value
                 binding.tvSpeedValue.text = String.format("%.2fx", value)
-                sendServiceCommand(AnkiDriveService.CMD_REFRESH_SETTINGS)
+                pushSettingsToStore()
             }
         }
 
         binding.switchSkipMedia.isChecked = prefs.skipImagesMathJax
         binding.switchSkipMedia.setOnCheckedChangeListener { _, isChecked ->
             prefs.skipImagesMathJax = isChecked
-            sendServiceCommand(AnkiDriveService.CMD_REFRESH_SETTINGS)
+            pushSettingsToStore()
         }
 
         binding.switchKeepScreenOn.isChecked = prefs.keepScreenOn
@@ -117,7 +177,7 @@ class MainActivity : AppCompatActivity() {
         binding.switchKeepScreenOn.setOnCheckedChangeListener { _, isChecked ->
             prefs.keepScreenOn = isChecked
             applyKeepScreenOn(isChecked)
-            sendServiceCommand(AnkiDriveService.CMD_REFRESH_SETTINGS)
+            pushSettingsToStore()
         }
     }
 
@@ -159,13 +219,7 @@ class MainActivity : AppCompatActivity() {
                 val deck = selectedDeck ?: return@setOnClickListener
                 AnkiDriveApp.clearLastCrash(this)
                 binding.btnCopyError.visibility = View.GONE
-                val intent = Intent(this, AnkiDriveService::class.java).apply {
-                    action = AnkiDriveService.CMD_START_DECK
-                    putExtra(AnkiDriveService.EXTRA_DECK_ID, deck.id)
-                    putExtra(AnkiDriveService.EXTRA_DECK_NAME, deck.name)
-                    putExtra(AnkiDriveService.EXTRA_DUE_COUNT, deck.totalDue)
-                }
-                ContextCompat.startForegroundService(this, intent)
+                withTransport { it.playFromMediaId("${AnkiDriveService.DECK_PREFIX}${deck.id}", null) }
             } catch (t: Throwable) {
                 AnkiDriveApp.saveError(this, "StartButton", t)
                 binding.tvStatusBanner.text = "Start failed: ${t.javaClass.simpleName}: ${t.message}"
@@ -174,7 +228,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnShowAnswer.setOnClickListener {
-            sendServiceCommand(AnkiDriveService.CMD_FLIP)
+            sendCustomAction(AnkiDriveService.ACTION_FLIP)
         }
 
         binding.btnAgain.setOnClickListener { sendGrade(AnkiContract.EASE_AGAIN) }
@@ -182,15 +236,16 @@ class MainActivity : AppCompatActivity() {
         binding.btnGood.setOnClickListener { sendGrade(AnkiContract.EASE_GOOD) }
         binding.btnEasy.setOnClickListener { sendGrade(AnkiContract.EASE_EASY) }
 
-        binding.btnReplay.setOnClickListener { sendServiceCommand(AnkiDriveService.CMD_REPLAY) }
-        binding.btnSkip.setOnClickListener { sendServiceCommand(AnkiDriveService.CMD_SKIP) }
-        binding.btnBury.setOnClickListener { sendServiceCommand(AnkiDriveService.CMD_BURY) }
+        binding.btnReplay.setOnClickListener { sendCustomAction(AnkiDriveService.ACTION_REPLAY) }
+        binding.btnSkip.setOnClickListener { sendCustomAction(AnkiDriveService.ACTION_SKIP) }
+        binding.btnBury.setOnClickListener { sendCustomAction(AnkiDriveService.ACTION_BURY) }
         binding.btnPauseStop.setOnClickListener {
             val st = SessionStateStore.state.value
             if (st.isPaused) {
-                sendServiceCommand(AnkiDriveService.CMD_FLIP)
+                // Play resumes the paused card (or reloads the deck if there is none).
+                withTransport { it.play() }
             } else {
-                sendServiceCommand(AnkiDriveService.CMD_PAUSE_STOP)
+                sendCustomAction(AnkiDriveService.ACTION_STOP_SESSION)
             }
         }
 
@@ -223,7 +278,8 @@ class MainActivity : AppCompatActivity() {
             binding.tvStatusBanner.text = "Connected to AnkiDroid API. Ready for Android Auto or phone review."
         }
 
-        lifecycleScope.launch {
+        deckLoadJob?.cancel()
+        deckLoadJob = lifecycleScope.launch {
             val res = withContext(Dispatchers.IO) { repository.getDecks() }
             res.onSuccess { list ->
                 decks = list
@@ -332,18 +388,41 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun sendGrade(ease: Int) {
-        val intent = Intent(this, AnkiDriveService::class.java).apply {
-            action = AnkiDriveService.CMD_GRADE
-            putExtra(AnkiDriveService.EXTRA_EASE, ease)
-        }
-        startService(intent)
+        sendCustomAction(
+            AnkiDriveService.ACTION_GRADE,
+            Bundle().apply { putInt(AnkiDriveService.EXTRA_EASE, ease) }
+        )
     }
 
-    private fun sendServiceCommand(action: String) {
-        val intent = Intent(this, AnkiDriveService::class.java).apply {
-            this.action = action
+    private fun sendCustomAction(action: String, extras: Bundle? = null) {
+        withTransport { it.sendCustomAction(action, extras) }
+    }
+
+    /** Runs [block] against the session's transport controls; never lets a failure crash the UI. */
+    private fun withTransport(block: (MediaControllerCompat.TransportControls) -> Unit) {
+        val c = controller
+        if (c == null) {
+            connectToService()
+            Toast.makeText(this, "Connecting to Anki Drive service… try again in a moment.", Toast.LENGTH_SHORT).show()
+            return
         }
-        startService(intent)
+        try {
+            block(c.transportControls)
+        } catch (t: Throwable) {
+            AnkiDriveApp.saveError(this, "TransportControl", t)
+        }
+    }
+
+    /** Settings live in SharedPreferences (read by the service at use time); mirror them into the
+     *  in-process state store so the UI and service agree immediately. */
+    private fun pushSettingsToStore() {
+        SessionStateStore.update {
+            it.copy(
+                ttsSpeed = prefs.ttsSpeed,
+                skipImagesMathJax = prefs.skipImagesMathJax,
+                keepScreenOn = prefs.keepScreenOn
+            )
+        }
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -354,7 +433,7 @@ class MainActivity : AppCompatActivity() {
         when (keyCode) {
             KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_ENTER -> {
                 if (state.side == CardSide.QUESTION) {
-                    sendServiceCommand(AnkiDriveService.CMD_FLIP)
+                    sendCustomAction(AnkiDriveService.ACTION_FLIP)
                 } else {
                     sendGrade(AnkiContract.EASE_GOOD)
                 }
@@ -377,15 +456,15 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
             KeyEvent.KEYCODE_R -> {
-                sendServiceCommand(AnkiDriveService.CMD_REPLAY)
+                sendCustomAction(AnkiDriveService.ACTION_REPLAY)
                 return true
             }
             KeyEvent.KEYCODE_S -> {
-                sendServiceCommand(AnkiDriveService.CMD_SKIP)
+                sendCustomAction(AnkiDriveService.ACTION_SKIP)
                 return true
             }
             KeyEvent.KEYCODE_B -> {
-                sendServiceCommand(AnkiDriveService.CMD_BURY)
+                sendCustomAction(AnkiDriveService.ACTION_BURY)
                 return true
             }
         }
