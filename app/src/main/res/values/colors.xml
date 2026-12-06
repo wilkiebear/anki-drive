@@ -1,0 +1,8 @@
+<resources>
+    <color name="again_red">#D32F2F</color>
+    <color name="hard_amber">#EF6C00</color>
+    <color name="good_green">#2E7D32</color>
+    <color name="easy_blue">#1565C0</color>
+    <color name="surface_card">#1E232B</color>
+    <color name="surface_banner">#2A2218</color>
+</resources>
