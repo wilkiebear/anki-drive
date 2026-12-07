@@ -217,8 +217,8 @@ class MainActivity : AppCompatActivity() {
         binding.btnStartSession.setOnClickListener {
             try {
                 val deck = selectedDeck ?: return@setOnClickListener
-                AnkiDriveApp.clearLastCrash(this)
-                binding.btnCopyError.visibility = View.GONE
+                // Don't clear the error log here: restarting after a crash would erase the evidence.
+                // (Long-press "Copy error" clears it.)
                 withTransport { it.playFromMediaId("${AnkiDriveService.DECK_PREFIX}${deck.id}", null) }
             } catch (t: Throwable) {
                 AnkiDriveApp.saveError(this, "StartButton", t)

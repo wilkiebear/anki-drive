@@ -5,6 +5,8 @@ import android.media.AudioAttributes
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.util.Log
 import com.ankidrive.app.AnkiDriveApp
 import java.util.Locale
 
@@ -55,6 +57,7 @@ class TtsSpeaker(context: Context) {
     }
 
     private fun onEngineInit(engine: TextToSpeech?, status: Int) {
+        Log.i(LOG_TAG, "TTS init status=$status engine=${engine?.defaultEngine}")
         if (isShutdown || engine == null || engine !== tts) return
         if (status == TextToSpeech.SUCCESS) {
             setupEngine(engine)
@@ -88,6 +91,28 @@ class TtsSpeaker(context: Context) {
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build()
             engine.setAudioAttributes(attrs)
+            engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {
+                    if (utteranceId?.startsWith("anki_speech") == true) Log.i(LOG_TAG, "speak start $utteranceId")
+                }
+
+                override fun onDone(utteranceId: String?) {
+                    if (utteranceId?.startsWith("anki_speech") == true) Log.i(LOG_TAG, "speak done $utteranceId")
+                }
+
+                override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                    if (utteranceId?.startsWith("anki_speech") == true) Log.i(LOG_TAG, "speak stopped $utteranceId")
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                    Log.w(LOG_TAG, "speak ERROR $utteranceId")
+                }
+
+                override fun onError(utteranceId: String?, errorCode: Int) {
+                    Log.w(LOG_TAG, "speak ERROR $utteranceId code=$errorCode")
+                }
+            })
 
             val res = engine.setLanguage(Locale.US)
             if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
@@ -162,6 +187,7 @@ class TtsSpeaker(context: Context) {
     }
 
     private companion object {
+        const val LOG_TAG = "AnkiDriveTts"
         const val MAX_INIT_ATTEMPTS = 3
         const val REINIT_DELAY_MS = 1500L
     }
