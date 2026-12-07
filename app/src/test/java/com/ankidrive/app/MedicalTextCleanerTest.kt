@@ -63,6 +63,31 @@ class MedicalTextCleanerTest {
     }
 
     @Test
+    fun `reads dashes between numbers as ranges`() {
+        assertEquals("pH 7.35 to 7.45", MedicalTextCleaner.cleanForSpeech("pH 7.35-7.45"))
+        assertEquals("Dose 10 to 20 mg/kg", MedicalTextCleaner.cleanForSpeech("Dose 10 – 20 mg/kg"))
+        assertEquals("MAC 1.1 to 1.3%", MedicalTextCleaner.cleanForSpeech("MAC 1.1—1.3%"))
+        assertEquals("1 to 2 to 3", MedicalTextCleaner.cleanForSpeech("1-2-3"))
+        assertEquals("35 to 45 mmHg", MedicalTextCleaner.cleanForSpeech("35−45 mmHg"))
+    }
+
+    @Test
+    fun `reads ranges written with html entities or split by tags`() {
+        assertEquals("4 to 6 hours", MedicalTextCleaner.cleanForSpeech("4&ndash;6 hours"))
+        assertEquals("100 to 120 ms", MedicalTextCleaner.cleanForSpeech("<b>100</b>&mdash;<b>120</b> ms"))
+    }
+
+    @Test
+    fun `leaves dashes that are not between two numbers alone`() {
+        // Units with negative exponents, ion charges and words keep their old handling.
+        assertEquals("dyn·s·cm-5", MedicalTextCleaner.cleanForSpeech("dyn·s·cm<sup>-5</sup>"))
+        assertEquals("HCO3-, Cl-", MedicalTextCleaner.cleanForSpeech("HCO<sub>3</sub><sup>-</sup>, Cl<sup>-</sup>"))
+        assertEquals("Type 2, insulin resistance", MedicalTextCleaner.cleanForSpeech("Type 2 — insulin resistance"))
+        // Display text is never rewritten.
+        assertEquals("7.35–7.45", MedicalTextCleaner.cleanForDisplay("7.35–7.45"))
+    }
+
+    @Test
     fun `strips sound and tts tags cleanly`() {
         val raw = "What is MAC? [sound:mac.mp3] {{tts en_US speed=1.1:Question}}"
         val speech = MedicalTextCleaner.cleanForSpeech(raw)

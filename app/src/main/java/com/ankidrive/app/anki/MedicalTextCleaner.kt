@@ -5,6 +5,14 @@ object MedicalTextCleaner {
     private val IMG_REGEX = Regex("""<img\b""", RegexOption.IGNORE_CASE)
     private val MATHJAX_REGEX = Regex("""\\\(|\\\[|\[\$\$?\]|\$\$|\[latex\]""", RegexOption.IGNORE_CASE)
 
+    /**
+     * A dash between two numbers is a range in card text ("7.35–7.45", "10 - 20 mg"), so it is
+     * spoken as "to". Covers hyphen-minus, Unicode hyphens, figure dash, en dash, em dash and the
+     * minus sign, with optional spaces. The second number is a lookahead so chains like
+     * "1-2-3" become "1 to 2 to 3".
+     */
+    private val NUMBER_RANGE_REGEX = Regex("""(\d)\s*[-‐‑‒–—−]\s*(?=\d)""")
+
     private val WHITESPACE_REGEX = Regex("""\s+""")
     private val SPACE_BEFORE_PUNCT_REGEX = Regex("""\s+([.,;:])""")
     private val PUNCT_NEEDS_SPACE_REGEX = Regex("""([.,;:])(?=[^\s\d])""")
@@ -74,6 +82,8 @@ object MedicalTextCleaner {
         text = ANY_TAG_REGEX.replace(text, " ")
         text = decodeEntities(text, forSpeech = true)
         text = replaceUnicodeSubSup(text)
+        // Must run before SPEECH_SYMBOLS, which turns dashes into pauses.
+        text = NUMBER_RANGE_REGEX.replace(text, "$1 to ")
 
         for ((sym, spoken) in SPEECH_SYMBOLS) {
             if (text.contains(sym)) {
@@ -128,6 +138,9 @@ object MedicalTextCleaner {
             .replace("&quot;", "\"", ignoreCase = true)
             .replace("&#39;", "'")
             .replace("&apos;", "'", ignoreCase = true)
+            .replace("&ndash;", "–", ignoreCase = true)
+            .replace("&mdash;", "—", ignoreCase = true)
+            .replace("&minus;", "−", ignoreCase = true)
 
         text = NUMERIC_ENTITY_DEC.replace(text) { m ->
             codePointToString(m.groupValues[1].toIntOrNull()) ?: m.value

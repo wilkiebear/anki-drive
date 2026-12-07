@@ -7,7 +7,6 @@ import android.database.Cursor
 import androidx.core.content.ContextCompat
 import com.ankidrive.app.AnkiDriveApp
 import org.json.JSONArray
-import kotlin.math.min
 
 data class DeckInfo(
     val id: Long,
@@ -128,6 +127,16 @@ class AnkiRepository(private val context: Context) {
         }
     }
 
+    /**
+     * Returns the card at the top of AnkiDroid's queue for [deckId].
+     *
+     * AnkiDroid's scheduler (v3 / Rust backend) only accepts an answer for the card at the TOP of
+     * its queue; answering any other card fails inside AnkiDroid with "not at top of queue" (and the
+     * provider still reports success), so the card just comes straight back. We therefore never
+     * present a card from further down the queue. A card we must not present (images/MathJax when
+     * that setting is on, unreadable, or one the user pressed Skip on) is buried in AnkiDroid,
+     * which removes it from today's queue, and we look at the new top.
+     */
     fun fetchNextCard(
         deckId: Long,
         skippedKeys: MutableSet<Pair<Long, Int>>,
@@ -137,129 +146,93 @@ class AnkiRepository(private val context: Context) {
             return FetchResult.Error("Missing AnkiDroid database permission.")
         }
 
-        var totalNewlySkipped = 0
-        // AnkiDroid returns the next `limit` due cards in scheduler order. If every row in the window
-        // was skipped (manually, or auto-skipped for images/MathJax) the deck is NOT necessarily
-        // finished, so widen the window and try again rather than reporting "deck complete".
-        while (true) {
-            val skippedBefore = synchronized(skippedKeys) { skippedKeys.size }
-            val limit = min(MAX_FETCH_LIMIT, skippedBefore + 10)
-            val pass = fetchNextCardOnce(deckId, skippedKeys, skipImagesAndMathJax, limit)
-            when (pass) {
-                is PassResult.Done -> {
-                    val res = pass.result
-                    totalNewlySkipped += pass.newlySkipped
-                    return when (res) {
-                        is FetchResult.Card -> res.copy(newlySkippedCount = totalNewlySkipped)
-                        is FetchResult.DeckComplete -> res.copy(newlySkippedCount = totalNewlySkipped)
-                        is FetchResult.Error -> res
-                    }
+        var newlyBuried = 0
+        try {
+            repeat(MAX_AUTO_BURY_PER_FETCH) {
+                val top = queryTopCard(deckId)
+                    ?: return FetchResult.Error("No response from AnkiDroid API. Is 'Enable AnkiDroid API' turned on?")
+                if (top.isEmpty) {
+                    return FetchResult.DeckComplete(newlySkippedCount = newlyBuried)
                 }
-                is PassResult.WindowExhausted -> {
-                    totalNewlySkipped += pass.newlySkipped
-                    val skippedAfter = synchronized(skippedKeys) { skippedKeys.size }
-                    if (limit >= MAX_FETCH_LIMIT || skippedAfter <= skippedBefore) {
+                val noteId = top.noteId
+                val cardOrd = top.cardOrd
+                val key = noteId to cardOrd
+
+                val qa = if (synchronized(skippedKeys) { skippedKeys.contains(key) }) null
+                else loadQuestionAndAnswer(noteId, cardOrd)
+                val mustSkip = qa == null || (skipImagesAndMathJax &&
+                    (MedicalTextCleaner.hasImageOrMathJax(qa.first) || MedicalTextCleaner.hasImageOrMathJax(qa.second)))
+
+                if (mustSkip) {
+                    if (!buryCard(noteId, cardOrd)) {
                         return FetchResult.Error(
-                            "Too many cards skipped this session to find the next one. Review the rest on your phone."
+                            "A card with images or formulas is next and could not be set aside. " +
+                                "Review it in AnkiDroid, or turn off 'Skip images/MathJax'."
                         )
                     }
+                    synchronized(skippedKeys) { skippedKeys.add(key) }
+                    newlyBuried++
+                    return@repeat
                 }
+
+                val rawQ = qa!!.first
+                val rawA = qa.second
+                val qDisp = MedicalTextCleaner.cleanForDisplay(rawQ).ifBlank { "(Empty question)" }
+                val aDisp = MedicalTextCleaner.cleanForDisplay(rawA).ifBlank { "(Empty answer)" }
+                val qSpeech = MedicalTextCleaner.cleanForSpeech(rawQ).ifBlank { "Blank question." }
+                val aSpeech = MedicalTextCleaner.cleanForSpeech(rawA).ifBlank { "Blank answer." }
+
+                return FetchResult.Card(
+                    card = ReviewCard(
+                        noteId = noteId,
+                        cardOrd = cardOrd,
+                        deckId = deckId,
+                        questionDisplay = qDisp,
+                        answerDisplay = aDisp,
+                        questionSpeech = qSpeech,
+                        answerSpeech = aSpeech,
+                        rawQuestion = rawQ,
+                        rawAnswer = rawA,
+                        buttonCount = top.buttonCount
+                    ),
+                    newlySkippedCount = newlyBuried
+                )
             }
-        }
-    }
-
-    private sealed class PassResult {
-        data class Done(val result: FetchResult, val newlySkipped: Int) : PassResult()
-        data class WindowExhausted(val newlySkipped: Int) : PassResult()
-    }
-
-    private fun fetchNextCardOnce(
-        deckId: Long,
-        skippedKeys: MutableSet<Pair<Long, Int>>,
-        skipImagesAndMathJax: Boolean,
-        limit: Int
-    ): PassResult {
-        var newlySkipped = 0
-        val skippedSnapshot = synchronized(skippedKeys) { skippedKeys.toSet() }
-        var rowsSeen = 0
-
-        return try {
-            context.contentResolver.query(
-                AnkiContract.REVIEW_INFO_URI,
-                null,
-                "limit=?,deckID=?",
-                arrayOf(limit.toString(), deckId.toString()),
-                null
-            )?.use { cursor ->
-                val noteIdIdx = cursor.getColumnIndexOrThrow(AnkiContract.ReviewInfo.NOTE_ID)
-                val ordIdx = cursor.getColumnIndexOrThrow(AnkiContract.ReviewInfo.CARD_ORD)
-                val btnIdx = cursor.getColumnIndex(AnkiContract.ReviewInfo.BUTTON_COUNT)
-
-                while (cursor.moveToNext()) {
-                    rowsSeen++
-                    val noteId = cursor.getLong(noteIdIdx)
-                    val cardOrd = cursor.getInt(ordIdx)
-                    val key = noteId to cardOrd
-                    if (skippedSnapshot.contains(key)) {
-                        continue
-                    }
-
-                    val buttonCount = if (btnIdx >= 0) cursor.getInt(btnIdx).coerceIn(2, 4) else 4
-                    val qa = loadQuestionAndAnswer(noteId, cardOrd)
-                    if (qa == null) {
-                        // Unreadable card: skip it for this session so it can't block the queue.
-                        synchronized(skippedKeys) { skippedKeys.add(key) }
-                        newlySkipped++
-                        continue
-                    }
-                    val rawQ = qa.first
-                    val rawA = qa.second
-
-                    if (skipImagesAndMathJax &&
-                        (MedicalTextCleaner.hasImageOrMathJax(rawQ) || MedicalTextCleaner.hasImageOrMathJax(rawA))
-                    ) {
-                        synchronized(skippedKeys) { skippedKeys.add(key) }
-                        newlySkipped++
-                        continue
-                    }
-
-                    val qDisp = MedicalTextCleaner.cleanForDisplay(rawQ).ifBlank { "(Empty question)" }
-                    val aDisp = MedicalTextCleaner.cleanForDisplay(rawA).ifBlank { "(Empty answer)" }
-                    val qSpeech = MedicalTextCleaner.cleanForSpeech(rawQ).ifBlank { "Blank question." }
-                    val aSpeech = MedicalTextCleaner.cleanForSpeech(rawA).ifBlank { "Blank answer." }
-
-                    return PassResult.Done(FetchResult.Card(
-                        card = ReviewCard(
-                            noteId = noteId,
-                            cardOrd = cardOrd,
-                            deckId = deckId,
-                            questionDisplay = qDisp,
-                            answerDisplay = aDisp,
-                            questionSpeech = qSpeech,
-                            answerSpeech = aSpeech,
-                            rawQuestion = rawQ,
-                            rawAnswer = rawA,
-                            buttonCount = buttonCount
-                        ),
-                        newlySkippedCount = newlySkipped
-                    ), newlySkipped)
-                }
-
-                if (rowsSeen >= limit) {
-                    // Window full of skipped cards: there may be more due cards beyond it.
-                    PassResult.WindowExhausted(newlySkipped)
-                } else {
-                    PassResult.Done(FetchResult.DeckComplete(newlySkippedCount = newlySkipped), newlySkipped)
-                }
-            } ?: PassResult.Done(
-                FetchResult.Error("No response from AnkiDroid API. Is 'Enable AnkiDroid API' turned on?"),
-                newlySkipped
+            return FetchResult.Error(
+                "Set aside $MAX_AUTO_BURY_PER_FETCH image/formula cards in a row. Review the rest of this deck on your phone."
             )
         } catch (t: Throwable) {
             AnkiDriveApp.saveError(context, "FetchNextCard", t)
-            PassResult.Done(
-                FetchResult.Error("Error loading card (${t.javaClass.simpleName}): ${t.message ?: "unknown error"}"),
-                newlySkipped
+            return FetchResult.Error("Error loading card (${t.javaClass.simpleName}): ${t.message ?: "unknown error"}")
+        }
+    }
+
+    /** The card at the top of AnkiDroid's queue; [isEmpty] when nothing is due. */
+    data class TopCard(val noteId: Long, val cardOrd: Int, val buttonCount: Int) {
+        val isEmpty: Boolean get() = noteId == -1L
+
+        companion object {
+            val EMPTY = TopCard(-1L, -1, 4)
+        }
+    }
+
+    /** Queries the single top-of-queue card. Returns null if AnkiDroid gave no cursor. */
+    fun queryTopCard(deckId: Long): TopCard? {
+        return context.contentResolver.query(
+            AnkiContract.REVIEW_INFO_URI,
+            null,
+            "limit=?,deckID=?",
+            arrayOf("1", deckId.toString()),
+            null
+        )?.use { cursor ->
+            if (!cursor.moveToFirst()) return@use TopCard.EMPTY
+            val noteIdIdx = cursor.getColumnIndexOrThrow(AnkiContract.ReviewInfo.NOTE_ID)
+            val ordIdx = cursor.getColumnIndexOrThrow(AnkiContract.ReviewInfo.CARD_ORD)
+            val btnIdx = cursor.getColumnIndex(AnkiContract.ReviewInfo.BUTTON_COUNT)
+            TopCard(
+                noteId = cursor.getLong(noteIdIdx),
+                cardOrd = cursor.getInt(ordIdx),
+                buttonCount = if (btnIdx >= 0) cursor.getInt(btnIdx).coerceIn(2, 4) else 4
             )
         }
     }
@@ -330,6 +303,25 @@ class AnkiRepository(private val context: Context) {
         return null
     }
 
+    enum class AnswerResult { SAVED, NOT_AT_TOP, FAILED }
+
+    /**
+     * Saves a grade, but only if the card is still at the top of AnkiDroid's queue. Otherwise
+     * AnkiDroid rejects the answer internally ("not at top of queue") while still reporting
+     * success, which used to make the same card come back over and over. A different card can
+     * reach the top while one is being shown, e.g. a learning card whose step timer ran out.
+     */
+    fun answerCardIfTop(deckId: Long, noteId: Long, cardOrd: Int, ease: Int, timeTakenMs: Long): AnswerResult {
+        val top = try {
+            queryTopCard(deckId)
+        } catch (t: Throwable) {
+            AnkiDriveApp.saveError(context, "AnswerTopCheck", t)
+            null
+        } ?: return AnswerResult.FAILED
+        if (top.noteId != noteId || top.cardOrd != cardOrd) return AnswerResult.NOT_AT_TOP
+        return if (answerCard(noteId, cardOrd, ease, timeTakenMs)) AnswerResult.SAVED else AnswerResult.FAILED
+    }
+
     fun answerCard(noteId: Long, cardOrd: Int, ease: Int, timeTakenMs: Long): Boolean {
         return try {
             val clampedTime = timeTakenMs.coerceIn(1000L, 60_000L)
@@ -363,6 +355,6 @@ class AnkiRepository(private val context: Context) {
 
     private companion object {
         val CLOZE_REGEX = Regex("""\{\{c\d+::""")
-        const val MAX_FETCH_LIMIT = 500
+        const val MAX_AUTO_BURY_PER_FETCH = 200
     }
 }
