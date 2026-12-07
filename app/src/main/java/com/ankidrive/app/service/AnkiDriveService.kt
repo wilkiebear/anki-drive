@@ -101,6 +101,7 @@ class AnkiDriveService : MediaBrowserServiceCompat() {
         repository = AnkiRepository(this)
         prefs = AppPrefs(this)
         tts = TtsSpeaker(this)
+        applyVoicePrefs()
         keepAlive = SilentKeepAlive()
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
@@ -444,6 +445,7 @@ class AnkiDriveService : MediaBrowserServiceCompat() {
                 // Used by the phone UI (only reachable by allowlisted MediaBrowser clients).
                 ACTION_FLIP -> handleFlipToAnswer()
                 ACTION_GRADE -> handleGrade(extras?.getInt(EXTRA_EASE, -1) ?: -1)
+                ACTION_PREVIEW_VOICES -> previewVoices()
             }
         }
     }
@@ -719,7 +721,22 @@ class AnkiDriveService : MediaBrowserServiceCompat() {
             return
         }
         replayOnFocusGain = false
+        applyVoicePrefs()
         tts.speak(text, prefs.ttsSpeed)
+    }
+
+    /** Copies the voice settings (changed on the phone screen) into the speaker. */
+    private fun applyVoicePrefs() {
+        tts.distinctBracketVoice = prefs.bracketVoice
+        tts.normalVoiceName = prefs.normalVoiceName
+        tts.bracketVoiceName = prefs.bracketVoiceName
+        tts.bracketPitch = prefs.bracketPitch
+    }
+
+    /** Lets the settings screen audition the chosen voices through the real speech path. */
+    private fun previewVoices() {
+        applyVoicePrefs()
+        tts.speak(VOICE_PREVIEW_TEXT, prefs.ttsSpeed)
     }
 
     private suspend fun loadNextCardInternal(deckId: Long) {
@@ -1156,6 +1173,9 @@ class AnkiDriveService : MediaBrowserServiceCompat() {
         const val ACTION_FLIP = "com.ankidrive.app.ACTION_FLIP"
         const val ACTION_GRADE = "com.ankidrive.app.ACTION_GRADE"
         const val EXTRA_EASE = "extra_ease"
+        const val ACTION_PREVIEW_VOICES = "com.ankidrive.app.ACTION_PREVIEW_VOICES"
+        private const val VOICE_PREVIEW_TEXT =
+            "This is the normal voice. (And this is the bracket voice.) Back to normal."
 
         private const val LOG_TAG = "AnkiDriveService"
 

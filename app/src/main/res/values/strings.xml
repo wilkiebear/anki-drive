@@ -14,6 +14,19 @@
     <string name="skip_session">Skip</string>
     <string name="bury">Bury</string>
     <string name="pause_stop">Pause</string>
-    <string name="skip_media_label">Skip images &amp; MathJax (session only)</string>
+    <string name="skip_media_label">Skip images &amp; MathJax (buries them until tomorrow)</string>
+    <string name="bracket_voice_label">Read (brackets) in a different voice</string>
+    <string name="normal_voice_label">Normal voice</string>
+    <string name="bracket_voice_picker_label">Bracket voice</string>
+    <string name="preview_voices_label">Preview voices</string>
+    <string name="bracket_pitch_label">Bracket pitch</string>
+    <string name="bracket_pitch_edit_hint">Bracket pitch value, tap to type an exact number</string>
     <string name="keep_screen_on_label">Keep phone screen on</string>
+    <string name="settings_title">Settings</string>
+    <string name="settings_speech_header">Speech</string>
+    <string name="settings_review_header">Review</string>
+    <string name="settings_error_log_header">Error log</string>
+    <string name="error_log_empty">No errors recorded.</string>
+    <string name="copy_error_log">Copy log</string>
+    <string name="clear_error_log">Clear log</string>
 </resources>

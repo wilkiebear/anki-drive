@@ -1,10 +1,8 @@
 package com.ankidrive.app.ui
 
 import android.Manifest
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.ComponentName
-import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -92,7 +90,6 @@ class MainActivity : AppCompatActivity() {
             null
         )
 
-        setupSettingsControls()
         setupActionButtons()
         observeSessionState()
         requestStartupPermissionsIfNeeded()
@@ -125,19 +122,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        // Settings may have changed while the Settings screen was open.
+        applyKeepScreenOn(prefs.keepScreenOn)
         refreshStatusAndDecks()
-        showSavedCrashIfAny()
-    }
-
-    private fun showSavedCrashIfAny() {
-        val crash = AnkiDriveApp.getLastCrash(this)
-        if (!crash.isNullOrBlank()) {
-            val preview = crash.lineSequence().take(4).joinToString("\n")
-            binding.tvStatusBanner.text = "Last error:\n$preview"
-            binding.btnCopyError.visibility = View.VISIBLE
-        } else {
-            binding.btnCopyError.visibility = View.GONE
-        }
     }
 
     private fun requestStartupPermissionsIfNeeded() {
@@ -155,32 +142,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun setupSettingsControls() {
-        binding.sliderSpeed.value = prefs.ttsSpeed
-        binding.tvSpeedValue.text = String.format("%.2fx", prefs.ttsSpeed)
-        binding.sliderSpeed.addOnChangeListener { _, value, fromUser ->
-            if (fromUser) {
-                prefs.ttsSpeed = value
-                binding.tvSpeedValue.text = String.format("%.2fx", value)
-                pushSettingsToStore()
-            }
-        }
-
-        binding.switchSkipMedia.isChecked = prefs.skipImagesMathJax
-        binding.switchSkipMedia.setOnCheckedChangeListener { _, isChecked ->
-            prefs.skipImagesMathJax = isChecked
-            pushSettingsToStore()
-        }
-
-        binding.switchKeepScreenOn.isChecked = prefs.keepScreenOn
-        applyKeepScreenOn(prefs.keepScreenOn)
-        binding.switchKeepScreenOn.setOnCheckedChangeListener { _, isChecked ->
-            prefs.keepScreenOn = isChecked
-            applyKeepScreenOn(isChecked)
-            pushSettingsToStore()
-        }
-    }
-
     private fun applyKeepScreenOn(enabled: Boolean) {
         if (enabled) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -194,20 +155,8 @@ class MainActivity : AppCompatActivity() {
             permissionLauncher.launch(arrayOf(AnkiContract.PERMISSION))
         }
 
-        binding.btnCopyError.setOnClickListener {
-            val crash = AnkiDriveApp.getLastCrash(this) ?: SessionStateStore.state.value.lastError
-            if (!crash.isNullOrBlank()) {
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("AnkiDrive Error", crash))
-                Toast.makeText(this, "Error log copied to clipboard (long-press to clear)", Toast.LENGTH_SHORT).show()
-            }
-        }
-        binding.btnCopyError.setOnLongClickListener {
-            AnkiDriveApp.clearLastCrash(this)
-            binding.btnCopyError.visibility = View.GONE
-            refreshStatusAndDecks()
-            Toast.makeText(this, "Cleared saved crash log", Toast.LENGTH_SHORT).show()
-            true
+        binding.btnSettings.setOnClickListener {
+            startActivity(Intent(this, SettingsActivity::class.java))
         }
 
         binding.btnRefreshDecks.setOnClickListener {
@@ -218,12 +167,11 @@ class MainActivity : AppCompatActivity() {
             try {
                 val deck = selectedDeck ?: return@setOnClickListener
                 // Don't clear the error log here: restarting after a crash would erase the evidence.
-                // (Long-press "Copy error" clears it.)
+                // (Settings > Error log > Clear log clears it.)
                 withTransport { it.playFromMediaId("${AnkiDriveService.DECK_PREFIX}${deck.id}", null) }
             } catch (t: Throwable) {
                 AnkiDriveApp.saveError(this, "StartButton", t)
                 binding.tvStatusBanner.text = "Start failed: ${t.javaClass.simpleName}: ${t.message}"
-                binding.btnCopyError.visibility = View.VISIBLE
             }
         }
 
@@ -274,8 +222,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnGrantPermission.visibility = View.GONE
-        if (AnkiDriveApp.getLastCrash(this).isNullOrBlank()) {
-            binding.tvStatusBanner.text = "Connected to AnkiDroid API. Ready for Android Auto or phone review."
+        binding.tvStatusBanner.text = if (AnkiDriveApp.getLastCrash(this).isNullOrBlank()) {
+            "Connected to AnkiDroid API. Ready for Android Auto or phone review."
+        } else {
+            "Connected to AnkiDroid API. An error was logged — see Settings › Error log."
         }
 
         deckLoadJob?.cancel()
@@ -325,9 +275,6 @@ class MainActivity : AppCompatActivity() {
         try {
             if (state.lastError != null) {
                 binding.tvStatusBanner.text = state.lastError
-                if (!AnkiDriveApp.getLastCrash(this).isNullOrBlank()) {
-                    binding.btnCopyError.visibility = View.VISIBLE
-                }
             }
 
             binding.tvSessionStats.text = "Reviewed: ${state.reviewedCount} | Skipped: ${state.skippedCount}"
@@ -376,7 +323,6 @@ class MainActivity : AppCompatActivity() {
         } catch (t: Throwable) {
             AnkiDriveApp.saveError(this, "RenderState", t)
             binding.tvStatusBanner.text = "UI error: ${t.javaClass.simpleName}: ${t.message}"
-            binding.btnCopyError.visibility = View.VISIBLE
         }
     }
 
@@ -410,18 +356,6 @@ class MainActivity : AppCompatActivity() {
             block(c.transportControls)
         } catch (t: Throwable) {
             AnkiDriveApp.saveError(this, "TransportControl", t)
-        }
-    }
-
-    /** Settings live in SharedPreferences (read by the service at use time); mirror them into the
-     *  in-process state store so the UI and service agree immediately. */
-    private fun pushSettingsToStore() {
-        SessionStateStore.update {
-            it.copy(
-                ttsSpeed = prefs.ttsSpeed,
-                skipImagesMathJax = prefs.skipImagesMathJax,
-                keepScreenOn = prefs.keepScreenOn
-            )
         }
     }
 
