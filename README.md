@@ -37,4 +37,4 @@
 ```bash
 ./gradlew testDebugUnitTest assembleDebug
 ```
-The debug APK is generated at `app/build/outputs/apk/debug/app-debug.apk`.
+The debug APK is generated at `app/build/outputs/apk/debug/app-debug.apk`. It is also downloadable [here](https://github.com/wilkiebear/anki-drive/releases/latest).
